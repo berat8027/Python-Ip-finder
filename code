@@ -1,0 +1,1347 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+# ===========================================================================
+# Komutlar sol alt taraftaki terminal kısmından çalıştırılır.
+# ===========================================================================
+# ===========================================================================
+# Hatırlatma: Ip analizi için: python IPbulucu.py analyze IPAdresi
+# ===========================================================================
+
+"""Terminal Komutları 🚀
+
+
+1. DEMO"""
+# python IPbulucu.py demo
+"""Programın tüm özelliklerini test eder
+
+
+2. INTERACTIVE"""
+# python IPbulucu.py interactive
+"""Menü açar, seçim yaparsın
+
+
+3. LOCAL"""
+# python IPbulucu.py local
+"""Bilgisayarındaki IP'leri gösterir
+
+
+4. NETWORK"""
+# python IPbulucu.py network
+"""Hem yerel hem genel IP bilgilerini verir
+
+
+5. BATCH"""
+# Önce  ip_listesi.txt dosyası  oluştur:
+"""8.8.8.8
+1.1.1.1
+Sonra çalıştır:
+"""
+# python IPbulucu.py batch ip_listesi.txt
+"""
+Dosyadaki tüm IP'leri analiz eder
+"""
+
+"""
+IP Geolocator - Profesyonel IP Coğrafi Konum Tespit Aracı
+========================================================
+
+Kapsamlı IP geolocation ve ağ analiz aracı - Türkçe dokümantasyon ile.
+
+Özellikler:
+- IPv4/IPv6 desteği
+- Çoklu sağlayıcı geo-IP servisleri
+- NAT/VPN algılama
+- Güven skoru hesaplama
+- Asenkron işlemler
+- Önbellekleme sistemi
+- Rich CLI arayüzü
+- Hata toleransı
+- KVKK/GDPR uyumlu
+
+Yazar: IP Geolocator Ekibi
+Lisans: MIT
+Versiyon: 2.0.0"""
+
+import asyncio
+import ipaddress
+import json
+import logging
+import platform
+import socket
+import sys
+import time
+from collections import Counter
+from dataclasses import dataclass, asdict, field
+from datetime import datetime, timezone
+from typing import Dict, List, Optional, Any
+
+
+# Gerekli kütüphaneleri kontrol et
+def check_dependencies():
+    """Gerekli kütüphaneleri kontrol eder"""
+    required_packages = {
+        'aiohttp': 'HTTP istekleri için',
+        'rich': 'Güzel CLI çıktıları için',
+        'psutil': 'Sistem bilgileri için',
+        'click': 'CLI komutları için'
+    }
+
+    missing = []
+    available_packages = {}
+
+    for package, description in required_packages.items():
+        try:
+            mod = __import__(package)
+            available_packages[package] = mod
+        except ImportError:
+            missing.append(f"{package} ({description})")
+
+    if missing:
+        print("❌ Eksik paketler:")
+        for pkg in missing:
+            print(f"  - {pkg}")
+        print("\n🔧 Kurulum: pip install aiohttp rich psutil click")
+        return False, {}
+
+    return True, available_packages
+
+
+# Kütüphane kontrolü
+deps_ok, packages = check_dependencies()
+if not deps_ok:
+    sys.exit(1)
+
+# Kütüphaneleri import et
+import aiohttp
+from rich.console import Console
+from rich.table import Table
+from rich.progress import Progress, SpinnerColumn, TextColumn
+from rich.panel import Panel
+from rich.prompt import Confirm, Prompt
+import psutil
+import click
+
+# Global nesneler
+console = Console()
+logger = logging.getLogger(__name__)
+
+# Konfigürasyon
+VERSION = "2.0.0"
+DEFAULT_TIMEOUT = 10
+CACHE_DURATION = 3600  # 1 saat
+MAX_RETRIES = 3
+
+# Logging ayarları
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    handlers=[
+        logging.StreamHandler(),
+        logging.FileHandler('ip_geolocator.log', encoding='utf-8')
+    ]
+)
+
+
+# ============================================================================
+# IP GEÇMİŞİ FONKSİYONU
+# ============================================================================
+
+def log_ip_history(ip: str, analysis_result: Optional[str] = None):
+    """IP geçmişini Ip_gecmisi.log dosyasına kaydet"""
+    try:
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        log_entry = f"{timestamp} - Analiz edilen IP: {ip}"
+
+        if analysis_result:
+            log_entry += f" - Sonuç: {analysis_result}"
+
+        log_entry += "\n"
+
+        with open('Ip_gecmisi.log', 'a', encoding='utf-8') as f:
+            f.write(log_entry)
+
+    except Exception as e:
+        logger.error(f"IP geçmişi kaydetme hatası: {e}")
+
+
+# ============================================================================
+# VERİ MODELLERİ
+# ============================================================================
+
+@dataclass
+class IPInfo:
+    """IP adresi bilgi modeli"""
+    address: str
+    version: int
+    is_private: bool = False
+    is_loopback: bool = False
+    is_multicast: bool = False
+    is_reserved: bool = False
+    interface: Optional[str] = None
+
+    def __post_init__(self):
+        """IP adresi özelliklerini otomatik hesapla"""
+        try:
+            ip_obj = ipaddress.ip_address(self.address)
+            self.version = ip_obj.version
+            self.is_private = ip_obj.is_private
+            self.is_loopback = ip_obj.is_loopback
+            self.is_multicast = ip_obj.is_multicast
+            self.is_reserved = ip_obj.is_reserved
+        except ValueError as e:
+            logger.error(f"Geçersiz IP adresi: {self.address} - {e}")
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class GeoLocation:
+    """Coğrafi konum bilgileri"""
+    country: Optional[str] = None
+    country_code: Optional[str] = None
+    region: Optional[str] = None
+    city: Optional[str] = None
+    postal_code: Optional[str] = None
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    timezone: Optional[str] = None
+    accuracy_radius: Optional[int] = None
+
+
+@dataclass
+class NetworkInfo:
+    """Ağ bilgileri"""
+    isp: Optional[str] = None
+    organization: Optional[str] = None
+    asn: Optional[str] = None
+    asn_name: Optional[str] = None
+    domain: Optional[str] = None
+
+
+@dataclass
+class SecurityInfo:
+    """Güvenlik bilgileri"""
+    is_proxy: Optional[bool] = None
+    is_vpn: Optional[bool] = None
+    is_hosting: Optional[bool] = None
+    is_tor: Optional[bool] = None
+    threat_level: Optional[str] = None
+    trust_score: Optional[float] = None
+
+
+@dataclass
+class IPAnalysis:
+    """Kapsamlı IP analiz sonucu"""
+    ip_info: IPInfo
+    geolocation: GeoLocation = field(default_factory=GeoLocation)
+    network: NetworkInfo = field(default_factory=NetworkInfo)
+    security: SecurityInfo = field(default_factory=SecurityInfo)
+    timestamp: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    providers: List[str] = field(default_factory=list)
+    confidence_score: float = 0.0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            'ip_info': self.ip_info.to_dict(),
+            'geolocation': asdict(self.geolocation),
+            'network': asdict(self.network),
+            'security': asdict(self.security),
+            'timestamp': self.timestamp.isoformat(),
+            'providers': self.providers,
+            'confidence_score': self.confidence_score
+        }
+
+
+# ============================================================================
+# YARDIMCI FONKSİYONLAR
+# ============================================================================
+
+def validate_ip(ip: str) -> bool:
+    """IP adresi doğrulaması"""
+    try:
+        ipaddress.ip_address(ip)
+        return True
+    except ValueError:
+        return False
+
+
+def calculate_trust_score(analyses: List[IPAnalysis]) -> float:
+    """Güven skoru hesapla"""
+    if not analyses:
+        return 0.0
+
+    base_score = 1.0
+    provider_count = len(set().union(*[a.providers for a in analyses]))
+
+    # Provider çeşitliliği bonusu
+    diversity_bonus = min(0.3, provider_count * 0.1)
+
+    # Tutarlılık kontrolü
+    countries = [a.geolocation.country for a in analyses if a.geolocation.country]
+    consistency_score = 0.0
+    if countries:
+        most_common_country = Counter(countries).most_common(1)[0]
+        consistency_score = most_common_country[1] / len(countries)
+
+    final_score = base_score * consistency_score + diversity_bonus
+    return min(1.0, max(0.0, final_score))
+
+
+# ============================================================================
+# ÖNBELLEK SİSTEMİ
+# ============================================================================
+
+class SimpleCache:
+    """Basit bellek tabanlı önbellek"""
+
+    def __init__(self, max_size: int = 1000):
+        self.cache = {}
+        self.access_times = {}
+        self.max_size = max_size
+
+    def get(self, key: str) -> Optional[Any]:
+        """Önbellekten veri al"""
+        if key in self.cache:
+            data, expiry = self.cache[key]
+            if expiry > time.time():
+                self.access_times[key] = time.time()
+                return data
+            else:
+                self._remove(key)
+        return None
+
+    def set(self, key: str, value: Any, ttl: int = CACHE_DURATION) -> None:
+        """Önbelleğe veri kaydet"""
+        self._cleanup()
+
+        if len(self.cache) >= self.max_size:
+            oldest_key = min(self.access_times.keys(), key=self.access_times.get)
+            self._remove(oldest_key)
+
+        expiry = time.time() + ttl
+        self.cache[key] = (value, expiry)
+        self.access_times[key] = time.time()
+
+    def _remove(self, key: str) -> None:
+        """Anahtarı kaldır"""
+        self.cache.pop(key, None)
+        self.access_times.pop(key, None)
+
+    def _cleanup(self) -> None:
+        """Süresi dolmuş verileri temizle"""
+        current_time = time.time()
+        expired_keys = []
+
+        for key, (_, expiry) in self.cache.items():
+            if expiry <= current_time:
+                expired_keys.append(key)
+
+        for key in expired_keys:
+            self._remove(key)
+
+
+# ============================================================================
+# GEO-IP SAĞLAYICILARI
+# ============================================================================
+
+class BaseGeoProvider:
+    """Temel geo-IP sağlayıcısı"""
+
+    def __init__(self, name: str, base_url: str, timeout: int = DEFAULT_TIMEOUT):
+        self.name = name
+        self.base_url = base_url
+        self.timeout = timeout
+        self.session = None
+
+    async def __aenter__(self):
+        timeout = aiohttp.ClientTimeout(total=self.timeout)
+        self.session = aiohttp.ClientSession(
+            timeout=timeout,
+            headers={'User-Agent': f'IP-Geolocator/{VERSION}'}
+        )
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        if self.session:
+            await self.session.close()
+
+    async def get_geo_info(self, ip: str) -> Optional[IPAnalysis]:
+        """IP için coğrafi bilgi al"""
+        if not self.session:
+            raise RuntimeError(f"{self.name} provider başlatılmamış")
+
+        try:
+            url = self.base_url.format(ip=ip)
+            async with self.session.get(url) as response:
+                if response.status == 200:
+                    data = await response.json()
+                    return self._parse_response(ip, data)
+                else:
+                    logger.warning(f"{self.name}: HTTP {response.status}")
+                    return None
+
+        except asyncio.TimeoutError:
+            logger.warning(f"{self.name}: Zaman aşımı")
+            return None
+        except Exception as e:
+            logger.error(f"{self.name} hatası: {e}")
+            return None
+
+    def _parse_response(self, ip: str, data: dict) -> IPAnalysis:
+        """Sağlayıcı yanıtını parse et - alt sınıflarda override edilir"""
+        raise NotImplementedError
+
+
+class IPAPIProvider(BaseGeoProvider):
+    """ip-api.com sağlayıcısı"""
+
+    def __init__(self):
+        super().__init__("ip-api", "http://ip-api.com/json/{ip}")
+
+    def _parse_response(self, ip: str, data: dict) -> IPAnalysis:
+        if data.get('status') == 'fail':
+            raise ValueError(f"IP-API hatası: {data.get('message', 'Bilinmeyen hata')}")
+
+        ip_info = IPInfo(address=ip, version=4 if '.' in ip else 6)
+
+        geo = GeoLocation(
+            country=data.get('country'),
+            country_code=data.get('countryCode'),
+            region=data.get('regionName'),
+            city=data.get('city'),
+            postal_code=data.get('zip'),
+            latitude=data.get('lat'),
+            longitude=data.get('lon'),
+            timezone=data.get('timezone')
+        )
+
+        network = NetworkInfo(
+            isp=data.get('isp'),
+            organization=data.get('org'),
+            asn=data.get('as')
+        )
+
+        security = SecurityInfo(
+            is_proxy=data.get('proxy', False),
+            is_hosting=data.get('hosting', False)
+        )
+
+        return IPAnalysis(
+            ip_info=ip_info,
+            geolocation=geo,
+            network=network,
+            security=security,
+            providers=[self.name]
+        )
+
+
+class IPInfoProvider(BaseGeoProvider):
+    """ipinfo.io sağlayıcısı"""
+
+    def __init__(self, api_key: Optional[str] = None):
+        super().__init__("ipinfo", "https://ipinfo.io/{ip}/json")
+        self.api_key = api_key
+
+    async def get_geo_info(self, ip: str) -> Optional[IPAnalysis]:
+        if not self.session:
+            raise RuntimeError(f"{self.name} provider başlatılmamış")
+
+        headers = {}
+        if self.api_key:
+            headers['Authorization'] = f'Bearer {self.api_key}'
+
+        try:
+            url = self.base_url.format(ip=ip)
+            async with self.session.get(url, headers=headers) as response:
+                if response.status == 200:
+                    data = await response.json()
+                    return self._parse_response(ip, data)
+                else:
+                    logger.warning(f"{self.name}: HTTP {response.status}")
+                    return None
+        except Exception as e:
+            logger.error(f"{self.name} hatası: {e}")
+            return None
+
+    def _parse_response(self, ip: str, data: dict) -> IPAnalysis:
+        ip_info = IPInfo(address=ip, version=4 if '.' in ip else 6)
+
+        # Koordinatları parse et
+        loc = data.get('loc', '').split(',')
+        lat, lon = None, None
+        if len(loc) == 2:
+            try:
+                lat, lon = float(loc[0]), float(loc[1])
+            except ValueError:
+                pass
+
+        geo = GeoLocation(
+            country=data.get('country'),
+            region=data.get('region'),
+            city=data.get('city'),
+            postal_code=data.get('postal'),
+            latitude=lat,
+            longitude=lon,
+            timezone=data.get('timezone')
+        )
+
+        network = NetworkInfo(
+            organization=data.get('org')
+        )
+
+        return IPAnalysis(
+            ip_info=ip_info,
+            geolocation=geo,
+            network=network,
+            providers=[self.name]
+        )
+
+
+# ============================================================================
+# AĞ KEŞİF SİSTEMİ
+# ============================================================================
+
+class NetworkDiscovery:
+    """Ağ keşif ve IP tespit sistemi"""
+
+    @staticmethod
+    def get_local_ips() -> List[IPInfo]:
+        """Yerel IP adreslerini tespit et"""
+        ips = []
+
+        try:
+            for interface_name, interface_addrs in psutil.net_if_addrs().items():
+                for addr in interface_addrs:
+                    if addr.family in (socket.AF_INET, socket.AF_INET6):
+                        try:
+                            # IPv6 adreslerin % işareti sonrası kısmını kaldır
+                            ip_addr = addr.address.split('%')[0]
+
+                            # Geçerli IP kontrolü
+                            ip_obj = ipaddress.ip_address(ip_addr)
+
+                            # Link-local IPv6 adreslerini atla
+                            if ip_obj.version == 6 and ip_addr.startswith('fe80'):
+                                continue
+
+                            ip_info = IPInfo(
+                                address=str(ip_obj),
+                                version=ip_obj.version,
+                                interface=interface_name
+                            )
+                            ips.append(ip_info)
+
+                        except ValueError:
+                            continue
+
+        except Exception as e:
+            logger.error(f"Yerel IP tespit hatası: {e}")
+
+        return ips
+
+    @staticmethod
+    async def get_public_ip(version: int = 4) -> Optional[str]:
+        """Genel IP adresini tespit et"""
+        services = {
+            4: [
+                'https://api.ipify.org',
+                'https://icanhazip.com',
+                'https://ifconfig.me/ip'
+            ],
+            6: [
+                'https://api6.ipify.org',
+                'https://icanhazip.com'
+            ]
+        }
+
+        timeout = aiohttp.ClientTimeout(total=5)
+
+        for service_url in services.get(version, []):
+            try:
+                async with aiohttp.ClientSession(timeout=timeout) as session:
+                    async with session.get(service_url) as response:
+                        if response.status == 200:
+                            ip = (await response.text()).strip()
+
+                            # JSON response kontrolü
+                            if service_url.endswith('/ip'):
+                                try:
+                                    data = json.loads(ip)
+                                    ip = data.get('origin', '').split(',')[0].strip()
+                                except json.JSONDecodeError:
+                                    pass
+
+                            if validate_ip(ip):
+                                return ip
+
+            except Exception as e:
+                logger.debug(f"Servis {service_url} başarısız: {e}")
+                continue
+
+        return None
+
+    @staticmethod
+    def detect_network_type() -> Dict[str, bool]:
+        """Ağ türünü tespit et (NAT, VPN vb.)"""
+        result = {
+            'behind_nat': False,
+            'using_vpn': False,
+            'has_ipv6': False
+        }
+
+        try:
+            local_ips = NetworkDiscovery.get_local_ips()
+
+            # IPv6 desteği kontrolü
+            result['has_ipv6'] = any(ip.version == 6 for ip in local_ips)
+
+            # NAT kontrolü (özel IP adresi varlığı)
+            result['behind_nat'] = any(ip.is_private for ip in local_ips)
+
+            # VPN interface kontrolü
+            interfaces = psutil.net_if_addrs().keys()
+            vpn_indicators = ['tun', 'tap', 'vpn', 'wg', 'ppp']
+            result['using_vpn'] = any(
+                any(indicator in iface.lower() for indicator in vpn_indicators)
+                for iface in interfaces
+            )
+
+        except Exception as e:
+            logger.error(f"Ağ türü tespit hatası: {e}")
+
+        return result
+
+
+# ============================================================================
+# ANA IP GEOLOCATOR SERVİSİ
+# ============================================================================
+
+class IPGeolocator:
+    """Ana IP Geolocator sınıfı"""
+
+    def __init__(self, use_cache: bool = True):
+        self.cache = SimpleCache() if use_cache else None
+        self.providers = [
+            IPAPIProvider(),
+            IPInfoProvider()
+        ]
+
+    async def analyze_ip(self, ip: str, providers: Optional[List[str]] = None) -> IPAnalysis:
+        """IP adresini analiz et"""
+        if not validate_ip(ip):
+            raise ValueError(f"Geçersiz IP adresi: {ip}")
+
+        # IP geçmişine kaydet
+        log_ip_history(ip, "Analiz başlatıldı")
+
+        # Önbellek kontrolü
+        cache_key = f"analysis_{ip}_{hash(tuple(sorted(providers or [])))}"
+        if self.cache:
+            cached = self.cache.get(cache_key)
+            if cached:
+                logger.info(f"Önbellekten döndürüldü: {ip}")
+                log_ip_history(ip, "Önbellekten döndürüldü")
+                return IPAnalysis(**cached)
+
+        # Sağlayıcı seçimi
+        active_providers = []
+        provider_names = providers or [p.name for p in self.providers]
+
+        for provider in self.providers:
+            if provider.name in provider_names:
+                active_providers.append(provider)
+
+        if not active_providers:
+            raise ValueError("Geçerli sağlayıcı bulunamadı")
+
+        # Paralel sağlayıcı sorguları
+        analyses = []
+
+        async def query_provider(provider):
+            try:
+                async with provider:
+                    return await provider.get_geo_info(ip)
+            except Exception as e:
+                logger.error(f"Sağlayıcı {provider.name} hatası: {e}")
+                return None
+
+        tasks = [query_provider(provider) for provider in active_providers]
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+
+        for result in results:
+            if isinstance(result, IPAnalysis):
+                analyses.append(result)
+
+        if not analyses:
+            log_ip_history(ip, "Hiçbir sağlayıcıdan veri alınamadı")
+            raise Exception("Hiçbir sağlayıcıdan veri alınamadı")
+
+        # Sonuçları birleştir
+        merged = self._merge_analyses(analyses)
+        merged.confidence_score = calculate_trust_score(analyses)
+
+        # Başarılı analiz sonucunu kaydet
+        analysis_summary = f"Ülke: {merged.geolocation.country or 'N/A'}, Şehir: {merged.geolocation.city or 'N/A'}"
+        log_ip_history(ip, f"Başarıyla analiz edildi - {analysis_summary}")
+
+        # Önbelleğe kaydet
+        if self.cache:
+            self.cache.set(cache_key, merged.to_dict())
+
+        return merged
+
+    def _merge_analyses(self, analyses: List[IPAnalysis]) -> IPAnalysis:
+        """Birden fazla analiz sonucunu birleştir"""
+        if not analyses:
+            raise ValueError("Birleştirilecek analiz bulunamadı")
+
+        if len(analyses) == 1:
+            return analyses[0]
+
+        # Temel IP bilgisini al
+        base = analyses[0]
+        merged = IPAnalysis(ip_info=base.ip_info)
+
+        # Tüm sağlayıcı isimlerini topla
+        all_providers = []
+        for analysis in analyses:
+            all_providers.extend(analysis.providers)
+        merged.providers = list(set(all_providers))
+
+        # Coğrafi bilgileri birleştir (çoğunluk oylaması)
+        countries = [a.geolocation.country for a in analyses if a.geolocation.country]
+        cities = [a.geolocation.city for a in analyses if a.geolocation.city]
+
+        if countries:
+            merged.geolocation.country = Counter(countries).most_common(1)[0][0]
+        if cities:
+            merged.geolocation.city = Counter(cities).most_common(1)[0][0]
+
+        # Koordinatları ortalama al
+        lats = [a.geolocation.latitude for a in analyses if a.geolocation.latitude]
+        lons = [a.geolocation.longitude for a in analyses if a.geolocation.longitude]
+
+        if lats and lons:
+            merged.geolocation.latitude = sum(lats) / len(lats)
+            merged.geolocation.longitude = sum(lons) / len(lons)
+
+        # İlk geçerli değerleri al
+        for analysis in analyses:
+            if not merged.geolocation.region and analysis.geolocation.region:
+                merged.geolocation.region = analysis.geolocation.region
+            if not merged.geolocation.timezone and analysis.geolocation.timezone:
+                merged.geolocation.timezone = analysis.geolocation.timezone
+            if not merged.network.isp and analysis.network.isp:
+                merged.network.isp = analysis.network.isp
+
+        return merged
+
+    def analyze_ip_sync(self, ip: str, providers: Optional[List[str]] = None) -> IPAnalysis:
+        """Senkron IP analizi"""
+        return asyncio.run(self.analyze_ip(ip, providers))
+
+    async def get_network_info(self) -> Dict[str, Any]:
+        """Kapsamlı ağ bilgilerini al"""
+        local_ips = NetworkDiscovery.get_local_ips()
+        public_ip = await NetworkDiscovery.get_public_ip()
+        network_type = NetworkDiscovery.detect_network_type()
+
+        result = {
+            'local_ips': [ip.to_dict() for ip in local_ips],
+            'public_ip': public_ip,
+            'network_type': network_type,
+            'public_analysis': None,
+            'timestamp': datetime.now(timezone.utc).isoformat(),
+            'system_info': {
+                'platform': platform.system(),
+                'hostname': socket.gethostname(),
+                'python_version': platform.python_version()
+            }
+        }
+
+        if public_ip:
+            try:
+                result['public_analysis'] = (await self.analyze_ip(public_ip)).to_dict()
+            except Exception as e:
+                logger.error(f"Genel IP analiz hatası: {e}")
+
+        return result
+
+
+# ============================================================================
+# CLI VE GÖRSEL ARAYÜZ
+# ============================================================================
+
+def display_ip_table(ips: List[IPInfo]):
+    """IP listesini tablo halinde göster"""
+    if not ips:
+        console.print("❌ Görüntülenecek IP adresi yok", style="red")
+        return
+
+    table = Table(title="🌐 Tespit Edilen IP Adresleri")
+    table.add_column("IP Adresi", style="cyan", no_wrap=True)
+    table.add_column("Versiyon", style="magenta")
+    table.add_column("Tür", style="green")
+    table.add_column("Arayüz", style="yellow")
+
+    for ip_info in ips:
+        ip_type = []
+        if ip_info.is_private:
+            ip_type.append("Özel")
+        if ip_info.is_loopback:
+            ip_type.append("Loopback")
+        if ip_info.is_multicast:
+            ip_type.append("Multicast")
+        if not ip_type:
+            ip_type.append("Genel")
+
+        table.add_row(
+            ip_info.address,
+            f"IPv{ip_info.version}",
+            ", ".join(ip_type),
+            ip_info.interface or "N/A"
+        )
+
+    console.print(table)
+
+
+def display_analysis(analysis: IPAnalysis):
+    """IP analiz sonucunu güzel formatta göster"""
+    content_lines = [f"🌐 IP: {analysis.ip_info.address}"]
+
+    # Coğrafi bilgiler
+    if analysis.geolocation.country:
+        flag = "🇹🇷" if analysis.geolocation.country_code == "TR" else "🌍"
+        content_lines.append(f"{flag} Ülke: {analysis.geolocation.country}")
+
+    if analysis.geolocation.region:
+        content_lines.append(f"📍 Bölge: {analysis.geolocation.region}")
+
+    if analysis.geolocation.city:
+        content_lines.append(f"🏙️ Şehir: {analysis.geolocation.city}")
+
+    if analysis.geolocation.latitude and analysis.geolocation.longitude:
+        content_lines.append(
+            f"🗺️ Koordinatlar: {analysis.geolocation.latitude:.4f}, {analysis.geolocation.longitude:.4f}"
+        )
+
+    if analysis.geolocation.timezone:
+        content_lines.append(f"⏰ Saat Dilimi: {analysis.geolocation.timezone}")
+
+    # Ağ bilgileri
+    if analysis.network.isp:
+        content_lines.append(f"🌐 ISP: {analysis.network.isp}")
+
+    if analysis.network.asn:
+        content_lines.append(f"🔢 ASN: {analysis.network.asn}")
+
+    # Güvenlik bilgileri
+    security_info = []
+    if analysis.security.is_proxy:
+        security_info.append("Proxy")
+    if analysis.security.is_vpn:
+        security_info.append("VPN")
+    if analysis.security.is_hosting:
+        security_info.append("Hosting")
+
+    if security_info:
+        content_lines.append(f"🔒 Güvenlik: {', '.join(security_info)}")
+
+    # Meta bilgiler
+    content_lines.append(f"📊 Güven Skoru: {analysis.confidence_score:.2f}")
+    content_lines.append(f"📡 Sağlayıcılar: {', '.join(analysis.providers)}")
+
+    panel = Panel(
+        "\n".join(content_lines),
+        title="🌍 IP Analiz Sonucu",
+        expand=False
+    )
+    console.print(panel)
+
+
+def save_to_file(data: Dict[str, Any], filename: Optional[str] = None) -> bool:
+    """Sonuçları JSON dosyasına kaydet"""
+    if not filename:
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"ip_analysis_{timestamp}.json"
+
+    try:
+        with open(filename, 'w', encoding='utf-8') as f:
+            json.dump(data, f, indent=2, ensure_ascii=False, default=str)
+        console.print(f"✅ Sonuçlar {filename} dosyasına kaydedildi", style="green")
+        return True
+    except Exception as e:
+        console.print(f"❌ Dosya kaydetme hatası: {e}", style="red")
+        return False
+
+
+# ============================================================================
+# İNTERAKTİF MENÜ SİSTEMİ
+# ============================================================================
+
+async def interactive_menu():
+    """İnteraktif menü sistemi"""
+    console.print("\n🌍 IP Geolocator - İnteraktif Mod", style="bold blue")
+    console.print("Kapsamlı IP analiz ve ağ keşif aracı\n", style="dim")
+
+    geolocator = IPGeolocator()
+
+    while True:
+        console.print("📋 Menü Seçenekleri:", style="bold")
+        console.print("1. 🏠 Yerel IP adreslerini göster")
+        console.print("2. 🌐 Genel IP'mi tespit et ve analiz et")
+        console.print("3. 🔍 Belirli bir IP adresini analiz et")
+        console.print("4. 📊 Kapsamlı ağ bilgilerini al")
+        console.print("5. 🧪 Demo IP'lerini test et")
+        console.print("6. 💾 Son sonuçları dosyaya kaydet")
+        console.print("7. ❌ Çıkış")
+
+        try:
+            choice = Prompt.ask(
+                "\nSeçiminizi yapın",
+                choices=["1", "2", "3", "4", "5", "6", "7"],
+                default="1"
+            )
+
+            if choice == "1":
+                console.print("\n🔄 Yerel IP adresleri tespit ediliyor...", style="yellow")
+                local_ips = NetworkDiscovery.get_local_ips()
+
+                if local_ips:
+                    display_ip_table(local_ips)
+
+                    # Ağ türü bilgisi
+                    network_info = NetworkDiscovery.detect_network_type()
+                    info_text = []
+                    if network_info['behind_nat']:
+                        info_text.append("🔒 NAT arkasında")
+                    if network_info['using_vpn']:
+                        info_text.append("🛡️ VPN kullanıyor")
+                    if network_info['has_ipv6']:
+                        info_text.append("🔗 IPv6 desteği var")
+
+                    if info_text:
+                        console.print(f"\n📝 Ağ Durumu: {', '.join(info_text)}", style="blue")
+                else:
+                    console.print("❌ Yerel IP adresi bulunamadı", style="red")
+
+            elif choice == "2":
+                console.print("\n🔄 Genel IP tespit ediliyor...", style="yellow")
+
+                with Progress(
+                        SpinnerColumn(),
+                        TextColumn("[progress.description]{task.description}"),
+                        console=console,
+                ) as progress:
+                    task = progress.add_task("Genel IP alınıyor...", total=None)
+                    public_ip = await NetworkDiscovery.get_public_ip()
+
+                if public_ip:
+                    console.print(f"🌐 Genel IP: {public_ip}", style="green")
+
+                    with Progress(
+                            SpinnerColumn(),
+                            TextColumn("[progress.description]{task.description}"),
+                            console=console,
+                    ) as progress:
+                        task = progress.add_task("IP analiz ediliyor...", total=None)
+                        analysis = await geolocator.analyze_ip(public_ip)
+
+                    display_analysis(analysis)
+                else:
+                    console.print("❌ Genel IP tespit edilemedi", style="red")
+
+            elif choice == "3":
+                ip_input = Prompt.ask("🔍 Analiz edilecek IP adresi")
+
+                if not validate_ip(ip_input):
+                    console.print("❌ Geçersiz IP adresi formatı", style="red")
+                    continue
+
+                console.print(f"\n🔄 {ip_input} analiz ediliyor...", style="yellow")
+
+                try:
+                    with Progress(
+                            SpinnerColumn(),
+                            TextColumn("[progress.description]{task.description}"),
+                            console=console,
+                    ) as progress:
+                        task = progress.add_task("Coğrafi bilgi alınıyor...", total=None)
+                        analysis = await geolocator.analyze_ip(ip_input)
+
+                    display_analysis(analysis)
+
+                    # Kaydetme seçeneği
+                    if Confirm.ask("\nBu sonucu dosyaya kaydetmek istiyor musunuz?"):
+                        save_to_file(analysis.to_dict())
+
+                except Exception as e:
+                    console.print(f"❌ Analiz hatası: {e}", style="red")
+
+            elif choice == "4":
+                console.print("\n🔄 Kapsamlı ağ bilgileri toplanıyor...", style="yellow")
+
+                with Progress(
+                        SpinnerColumn(),
+                        TextColumn("[progress.description]{task.description}"),
+                        console=console,
+                ) as progress:
+                    task = progress.add_task("Ağ bilgileri alınıyor...", total=None)
+                    network_info = await geolocator.get_network_info()
+
+                # Yerel IP'ler
+                if network_info['local_ips']:
+                    local_ips = [IPInfo(**ip_data) for ip_data in network_info['local_ips']]
+                    display_ip_table(local_ips)
+
+                # Genel IP analizi
+                if network_info['public_analysis']:
+                    analysis_data = network_info['public_analysis']
+                    analysis = IPAnalysis(
+                        ip_info=IPInfo(**analysis_data['ip_info']),
+                        geolocation=GeoLocation(**analysis_data['geolocation']),
+                        network=NetworkInfo(**analysis_data['network']),
+                        security=SecurityInfo(**analysis_data['security']),
+                        providers=analysis_data['providers'],
+                        confidence_score=analysis_data['confidence_score']
+                    )
+                    display_analysis(analysis)
+
+                # Sistem bilgileri
+                sys_info = network_info['system_info']
+                console.print(f"\n💻 Sistem: {sys_info['platform']} - {sys_info['hostname']}", style="blue")
+                console.print(f"🐍 Python: {sys_info['python_version']}", style="blue")
+
+                # Kaydetme seçeneği
+                if Confirm.ask("\nTüm bilgileri dosyaya kaydetmek istiyor musunuz?"):
+                    save_to_file(network_info)
+
+            elif choice == "5":
+                console.print("\n🧪 Demo IP'leri test ediliyor...", style="yellow")
+
+                demo_ips = [
+                    ("8.8.8.8", "Google DNS"),
+                    ("1.1.1.1", "Cloudflare DNS"),
+                    ("208.67.222.222", "OpenDNS"),
+                ]
+
+                for ip, description in demo_ips:
+                    console.print(f"\n🔄 {description} ({ip}) analiz ediliyor...", style="cyan")
+
+                    try:
+                        with Progress(
+                                SpinnerColumn(),
+                                TextColumn("[progress.description]{task.description}"),
+                                console=console,
+                        ) as progress:
+                            task = progress.add_task(f"{description} analiz ediliyor...", total=None)
+                            analysis = await geolocator.analyze_ip(ip)
+
+                        display_analysis(analysis)
+
+                        # Kısa bekleme
+                        await asyncio.sleep(1)
+
+                    except Exception as e:
+                        console.print(f"❌ {description} analiz hatası: {e}", style="red")
+
+            elif choice == "6":
+                console.print("\n💾 Mevcut oturum verileri kaydediliyor...", style="yellow")
+
+                # Cache verilerini kontrol et
+                if geolocator.cache and geolocator.cache.cache:
+                    cache_data = {
+                        'timestamp': datetime.now().isoformat(),
+                        'cached_analyses': len(geolocator.cache.cache),
+                        'cache_data': {k: v[0] for k, v in geolocator.cache.cache.items()}
+                    }
+                    save_to_file(cache_data, 'cache_data.json')
+                else:
+                    console.print("❌ Kaydedilecek önbellek verisi yok", style="red")
+
+            elif choice == "7":
+                console.print("👋 İyi günler!", style="bold green")
+                break
+
+        except KeyboardInterrupt:
+            console.print("\n👋 İyi günler!", style="bold green")
+            break
+        except Exception as e:
+            console.print(f"❌ Beklenmeyen hata: {e}", style="red")
+            logger.exception("İnteraktif menü hatası")
+
+
+# ============================================================================
+# CLI KOMUT SATIRI ARAYÜZÜ
+# ============================================================================
+
+@click.group()
+@click.version_option(VERSION, '--version', '-v')
+@click.option('--verbose', '-V', is_flag=True, help='Detaylı çıktı')
+def cli(verbose):
+    """🌍 IP Geolocator - Profesyonel IP coğrafi konum tespit aracı"""
+    if verbose:
+        logging.getLogger().setLevel(logging.DEBUG)
+
+
+@cli.command()
+@click.argument('ip', required=False)
+@click.option('--providers', '-p', multiple=True, help='Kullanılacak sağlayıcılar')
+@click.option('--output', '-o', type=click.Path(), help='Çıktı dosyası')
+@click.option('--format', 'output_format', type=click.Choice(['json', 'table']), default='table')
+def analyze(ip, providers, output, output_format):
+    """IP adresini analiz et"""
+
+    async def _analyze():
+        geolocator = IPGeolocator()
+
+        # IP belirtilmemişse genel IP'yi al
+        if not ip:
+            console.print("🔄 Genel IP tespit ediliyor...", style="yellow")
+            target_ip = await NetworkDiscovery.get_public_ip()
+            if not target_ip:
+                console.print("❌ Genel IP tespit edilemedi", style="red")
+                return
+        else:
+            target_ip = ip
+
+        if not validate_ip(target_ip):
+            console.print(f"❌ Geçersiz IP adresi: {target_ip}", style="red")
+            return
+
+        try:
+            console.print(f"🔄 {target_ip} analiz ediliyor...", style="yellow")
+            analysis = await geolocator.analyze_ip(target_ip, list(providers) if providers else None)
+
+            if output_format == 'table':
+                display_analysis(analysis)
+            else:
+                console.print(json.dumps(analysis.to_dict(), indent=2, ensure_ascii=False))
+
+            if output:
+                save_to_file(analysis.to_dict(), output)
+
+        except Exception as e:
+            console.print(f"❌ Analiz hatası: {e}", style="red")
+
+    asyncio.run(_analyze())
+
+
+@cli.command()
+@click.option('--output', '-o', type=click.Path(), help='Çıktı dosyası')
+def local(output):
+    """Yerel IP adreslerini listele"""
+    console.print("🔄 Yerel IP adresleri tespit ediliyor...", style="yellow")
+
+    local_ips = NetworkDiscovery.get_local_ips()
+    network_type = NetworkDiscovery.detect_network_type()
+
+    if local_ips:
+        display_ip_table(local_ips)
+
+        # Ağ durumu
+        info_parts = []
+        if network_type['behind_nat']:
+            info_parts.append("🔒 NAT arkasında")
+        if network_type['using_vpn']:
+            info_parts.append("🛡️ VPN kullanıyor")
+        if network_type['has_ipv6']:
+            info_parts.append("🔗 IPv6 desteği")
+
+        if info_parts:
+            console.print(f"\n📝 Ağ Durumu: {', '.join(info_parts)}", style="blue")
+
+        if output:
+            data = {
+                'local_ips': [ip.to_dict() for ip in local_ips],
+                'network_type': network_type,
+                'timestamp': datetime.now().isoformat()
+            }
+            save_to_file(data, output)
+    else:
+        console.print("❌ Yerel IP adresi bulunamadı", style="red")
+
+
+@cli.command()
+@click.option('--output', '-o', type=click.Path(), help='Çıktı dosyası')
+def network(output):
+    """Kapsamlı ağ bilgilerini al"""
+
+    async def _network():
+        console.print("🔄 Kapsamlı ağ bilgileri alınıyor...", style="yellow")
+
+        geolocator = IPGeolocator()
+        network_info = await geolocator.get_network_info()
+
+        # Yerel IP'ler
+        if network_info['local_ips']:
+            local_ips = [IPInfo(**ip_data) for ip_data in network_info['local_ips']]
+            display_ip_table(local_ips)
+
+        # Genel IP analizi
+        if network_info['public_analysis']:
+            console.print(f"\n🌐 Genel IP: {network_info['public_ip']}", style="green")
+            analysis_data = network_info['public_analysis']
+            analysis = IPAnalysis(
+                ip_info=IPInfo(**analysis_data['ip_info']),
+                geolocation=GeoLocation(**analysis_data['geolocation']),
+                network=NetworkInfo(**analysis_data['network']),
+                security=SecurityInfo(**analysis_data['security']),
+                providers=analysis_data['providers'],
+                confidence_score=analysis_data['confidence_score']
+            )
+            display_analysis(analysis)
+
+        # Sistem bilgileri
+        sys_info = network_info['system_info']
+        console.print(f"\n💻 Sistem: {sys_info['platform']} - {sys_info['hostname']}", style="blue")
+
+        if output:
+            save_to_file(network_info, output)
+
+    asyncio.run(_network())
+
+
+@cli.command()
+@click.argument('input_file', type=click.Path(exists=True))
+@click.option('--output', '-o', type=click.Path(), help='Çıktı dosyası')
+@click.option('--concurrent', '-c', default=5, help='Eşzamanlı işlem sayısı')
+def batch(input_file, output, concurrent):
+    """Dosyadan IP listesini toplu analiz et"""
+
+    async def _batch():
+        geolocator = IPGeolocator()
+
+        # IP listesini oku
+        try:
+            with open(input_file, 'r', encoding='utf-8') as f:
+                ips = [line.strip() for line in f if line.strip() and validate_ip(line.strip())]
+        except Exception as e:
+            console.print(f"❌ Dosya okuma hatası: {e}", style="red")
+            return
+
+        if not ips:
+            console.print("❌ Geçerli IP adresi bulunamadı", style="red")
+            return
+
+        console.print(f"🔄 {len(ips)} IP adresi analiz ediliyor...", style="yellow")
+
+        # Tüm IP'leri geçmişe kaydet
+        for ip in ips:
+            log_ip_history(ip, "Toplu analiz başlatıldı")
+
+        # Semaphore ile eşzamanlılığı sınırla
+        semaphore = asyncio.Semaphore(concurrent)
+        results = []
+
+        async def analyze_with_limit(ip):
+            async with semaphore:
+                try:
+                    return await geolocator.analyze_ip(ip)
+                except Exception as e:
+                    logger.error(f"IP {ip} analiz hatası: {e}")
+                    log_ip_history(ip, f"Toplu analiz hatası: {e}")
+                    return None
+
+        # Progress bar ile analiz
+        with Progress() as progress:
+            task = progress.add_task("Analiz ediliyor...", total=len(ips))
+
+            for coro in asyncio.as_completed([analyze_with_limit(ip) for ip in ips]):
+                result = await coro
+                if result:
+                    results.append(result)
+                progress.advance(task)
+
+        console.print(f"✅ {len(results)} IP başarıyla analiz edildi", style="green")
+
+        # Sonuçları göster
+        for result in results[:5]:  # İlk 5 sonucu göster
+            display_analysis(result)
+
+        if len(results) > 5:
+            console.print(f"... ve {len(results) - 5} sonuç daha", style="dim")
+
+        # Dosyaya kaydet
+        if output:
+            batch_data = {
+                'total_analyzed': len(results),
+                'timestamp': datetime.now().isoformat(),
+                'results': [r.to_dict() for r in results]
+            }
+            save_to_file(batch_data, output)
+
+    asyncio.run(_batch())
+
+
+@cli.command()
+def interactive():
+    """İnteraktif mod"""
+    asyncio.run(interactive_menu())
+
+
+@cli.command()
+def demo():
+    """Demo modunu çalıştır"""
+
+    async def _demo():
+        console.print("🌍 IP Geolocator Demo", style="bold blue")
+        console.print("Temel özelliklerin demonstrasyonu\n", style="dim")
+
+        geolocator = IPGeolocator()
+
+        # 1. Yerel IP'ler
+        console.print("1️⃣ Yerel IP Adresleri:", style="bold")
+        local_ips = NetworkDiscovery.get_local_ips()
+        if local_ips:
+            display_ip_table(local_ips)
+
+        # 2. Genel IP
+        console.print("\n2️⃣ Genel IP Tespiti:", style="bold")
+        public_ip = await NetworkDiscovery.get_public_ip()
+        if public_ip:
+            console.print(f"🌐 Genel IP: {public_ip}", style="green")
+
+            # 3. Genel IP analizi
+            console.print("\n3️⃣ Genel IP Analizi:", style="bold")
+            try:
+                analysis = await geolocator.analyze_ip(public_ip)
+                display_analysis(analysis)
+            except Exception as e:
+                console.print(f"❌ Analiz hatası: {e}", style="red")
+
+        # 4. Test IP'leri
+        console.print("\n4️⃣ Test IP Analizleri:", style="bold")
+        test_ips = [("8.8.8.8", "Google DNS"), ("1.1.1.1", "Cloudflare DNS")]
+
+        for ip, name in test_ips:
+            try:
+                console.print(f"\n🔄 {name} ({ip}) analiz ediliyor...", style="cyan")
+                analysis = await geolocator.analyze_ip(ip)
+                display_analysis(analysis)
+            except Exception as e:
+                console.print(f"❌ {name} analiz hatası: {e}", style="red")
+
+        console.print("\n✅ Demo tamamlandı!", style="bold green")
+
+    asyncio.run(_demo())
+
+
+# ============================================================================
+# ANA PROGRAM GİRİŞ NOKTASI
+# ============================================================================
+
+def main():
+    """Ana program giriş noktası"""
+    try:
+        cli()
+    except KeyboardInterrupt:
+        console.print("\n👋 İyi günler!", style="bold green")
+    except Exception as e:
+        console.print(f"\n❌ Kritik hata: {e}", style="bold red")
+        logger.exception("Program hatası")
+
+
+if __name__ == "__main__":
+    main()
